@@ -49,6 +49,54 @@ def export_entries(
     status: str | None = Query(default=None),
 ) -> StreamingResponse:
     service = require_service(module)
+
+    # 迁徙路线的“导出受限路线分区”复用统一导出入口：
+    # /api/migration_track/export?scope=partition&group_code=甲组
+    scope_mode = request.query_params.get("scope") or request.query_params.get("route_scope")
+    if module == "migration_track" and scope_mode:
+        from app.services.route_scope import ScopeRuleError, route_scope_service
+
+        group_code = (
+            request.query_params.get("group_code")
+            or request.query_params.get("group")
+            or request.query_params.get("协作组")
+        )
+        if not group_code:
+            raise HTTPException(status_code=400, detail="受限路线分区导出必须提供 group_code（协作组）")
+        round_key = request.query_params.get("round_key") or "JR2026-CO-REVIEW"
+        is_fine = str(scope_mode).lower() in ("fine", "fine_scope", "细范围", "细件", "point", "逐点")
+        try:
+            if is_fine:
+                # 细范围导出只渲染该组本轮已签收的细件，不借导出重复发放
+                code = route_scope_service.normalize_group(group_code)
+                grants = [
+                    g for g in route_scope_service.list_grants(group_code=code, round_key=round_key,
+                                                                precision="fine")
+                    if g.get("status") == "signed"
+                ]
+                if not grants:
+                    raise ScopeRuleError(
+                        "FINE_NOT_RECEIVED",
+                        "该协作组本轮尚无终端已签收的细范围文件，不能导出细件；请先完成领取与签收核对",
+                    )
+                doc = route_scope_service.build_file_document(grants[-1])
+            else:
+                outcome = route_scope_service.deliver_partition(
+                    group_code=group_code,
+                    round_key=round_key,
+                    credential_no=request.query_params.get("credential_no"),
+                    application_no=request.query_params.get("application_no"),
+                )
+                doc = outcome["file"]
+            csv_text = route_scope_service.render_csv(doc)
+        except ScopeRuleError as exc:
+            raise HTTPException(status_code=409, detail={"code": exc.code, "message": exc.message}) from exc
+        filename = f"route-scope-{doc['文件编号']}.csv"
+        return StreamingResponse(
+            iter([csv_text]), media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
     filters = {
         key: value.strip()
         for key, value in request.query_params.items()
@@ -94,5 +142,12 @@ def create_entry(module: str, payload: EntryPayload) -> ActionResult:
 @router.post("/{module}/{entry_id}/actions", response_model=ActionResult)
 def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResult:
     service = require_service(module)
-    entry, message = service.run_action(entry_id, payload.action.strip())
+    context: dict[str, Any] = dict(payload.context or {})
+    # 兼容把协作字段直接放在请求体顶层的调用方：顶层额外字段并入 context
+    for key, value in payload.model_dump(exclude={"action", "remark", "context"}).items():
+        if value is not None and key not in context:
+            context[key] = value
+    entry, message = service.run_action(
+        entry_id, payload.action.strip(), context=context or None
+    )
     return ActionResult(ok=entry is not None, message=message, entry=entry)

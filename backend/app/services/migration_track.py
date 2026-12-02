@@ -1,11 +1,15 @@
 """迁徙路线领域服务：位置记录→迁徙路线→年度总结，L1链关键节点。
 跨模块约束：追踪个体→位置记录(设备编号关联)或→tracking_device(佩戴对象)。
+
+路线范围协作扩展：迁徙路线工作台新增受限路线分区导出与范围凭据领取/签收/
+重试动作，全部裁定逻辑委托 app.services.route_scope，本服务只做模块适配。
 """
 from __future__ import annotations
 
 from typing import Any
 
 from app.services.base import BaseModuleService
+from app.services.route_scope import ScopeRuleError, route_scope_service
 from app.store import store
 
 
@@ -26,6 +30,85 @@ class MigrationTrackService(BaseModuleService):
         "source_status": "已回收",
         "message": "关联追踪设备已回收，无法验证路线，请先检查设备状态",
     }
+
+    # 路线范围协作动作（经通用动作接口调用时由上下文传递申请/文件/组信息）
+    SCOPE_WORKFLOW_ACTIONS = {
+        "申请细范围", "领取细件", "领取细范围",
+        "重试细件领取", "重试领取", "重试细范围领取",
+        "签收范围文件", "文件签收核对",
+        "导出受限路线分区", "导出路线分区",
+        "查询范围凭据", "范围凭据状态",
+    }
+
+    def run_action(
+        self,
+        entry_id: int,
+        action: str,
+        context: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        if action in self.SCOPE_WORKFLOW_ACTIONS:
+            return self._run_scope_workflow(entry_id, action, context or {})
+        return super().run_action(entry_id, action, context)
+
+    def _run_scope_workflow(
+        self,
+        entry_id: int,
+        action: str,
+        ctx: dict[str, Any],
+    ) -> tuple[dict[str, Any] | None, str]:
+        entry = self.get_entry(entry_id)
+        if entry is None:
+            return None, f"{self.ENTITY} {entry_id} 不存在"
+
+        try:
+            if action in ("申请细范围", "领取细件", "领取细范围"):
+                if ctx.get("application_no"):
+                    outcome = route_scope_service.claim(
+                        application_no=ctx["application_no"],
+                        idempotency_key=ctx.get("idempotency_key"),
+                    )
+                else:
+                    app = route_scope_service.find_or_create_application(
+                        group_code=ctx.get("group_code") or ctx.get("group") or "GA",
+                        round_key=ctx.get("round_key", "JR2026-CO-REVIEW"),
+                        credential_no=ctx.get("credential_no"),
+                        requested_precision=ctx.get("requested_precision", "fine"),
+                    )
+                    outcome = route_scope_service.claim(
+                        application_no=app["application_no"],
+                        idempotency_key=ctx.get("idempotency_key"),
+                    )
+            elif action in ("重试细件领取", "重试领取", "重试细范围领取"):
+                if not ctx.get("application_no"):
+                    return None, "重试细件领取必须在 context 中提供原申请编号 application_no"
+                outcome = route_scope_service.retry_application(
+                    ctx["application_no"], idempotency_key=ctx.get("idempotency_key"))
+            elif action in ("签收范围文件", "文件签收核对"):
+                outcome = route_scope_service.confirm_receipt(
+                    file_no=ctx.get("file_no") or ctx.get("文件编号"),
+                    checksum=ctx.get("checksum"),
+                    receipt_token=ctx.get("receipt_token"),
+                    file_content=ctx.get("file_content"),
+                    group_code=ctx.get("group_code") or ctx.get("group"),
+                    application_no=ctx.get("application_no"),
+                    confirmed_by=ctx.get("confirmed_by"),
+                )
+            elif action in ("导出受限路线分区", "导出路线分区"):
+                outcome = route_scope_service.deliver_partition(
+                    group_code=ctx.get("group_code") or ctx.get("group") or "GA",
+                    round_key=ctx.get("round_key", "JR2026-CO-REVIEW"),
+                    credential_no=ctx.get("credential_no"),
+                    application_no=ctx.get("application_no"),
+                )
+            else:
+                # 查询范围凭据：返回工作台总览快照
+                outcome = {"ok": True, "message": "路线范围协作状态已读取", "state": route_scope_service.state()}
+        except ScopeRuleError as exc:
+            return None, exc.message
+
+        # 把协作结果挂到路线记录的瞬时返回上（不落库污染业务行）
+        entry["scope_result"] = outcome
+        return entry, outcome.get("message", "路线范围协作操作已完成")
 
     def _run_action(self, entry_id: int, action: str):
         entry = self.get_entry(entry_id)
